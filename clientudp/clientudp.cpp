@@ -20,18 +20,20 @@ using MsgId = uint8_t;
 
 #pragma comment(lib, "ws2_32.lib")
 
+struct IncomingPacket;
 
 struct player {
-	uint16_t playerId;
-	uint16_t hp;
+	uint8_t playerId;
+	uint8_t hp;
 	float positionX;
 	float positionY;
 	float angleOfView;
 };
 // first layer Domain Object — Message
-struct Message {
+struct message {
 	std::vector<uint8_t> payload;
-	Message(std::vector<uint8_t> vec) : payload(std::move(vec)) {};
+	sockaddr_in targetSockaddr_;
+	message(std::vector<uint8_t> vec, sockaddr_in targetSockaddr) : payload(std::move(vec)), targetSockaddr_(targetSockaddr) {};
 };
 
 // second layer Transport Layer
@@ -39,17 +41,17 @@ class ITransport {
 public:
 	virtual ~ITransport() = default;
 
-	using DataCallback = std::function<void(std::span<const uint8_t>, sockaddr_in targetSockaddr)>;
-	virtual void startReceive(DataCallback cb) = 0;
+	using DataCallback = std::function<void(std::span<const uint8_t> data, sockaddr_in targetSockaddr, std::function<void(IncomingPacket packet)> queuePush)>;
+	using QueuePush = std::function<void(IncomingPacket packet)>;
+	virtual void startReceive(DataCallback cb, QueuePush qp) = 0;
 
-	virtual void send(std::span<const uint8_t> data, const sockaddr_in& targetSockaddr) = 0;
+	virtual void send(message msg) = 0;
 
 	virtual void stopReceive() = 0;
 };
 
 class UDPTransport : public ITransport {
 private:
-	DataCallback dataCallBack;
 	WSADATA data{};
 	sockaddr_in currentSockaddr_{};
 	SOCKET currentSocket_ = INVALID_SOCKET;
@@ -77,9 +79,15 @@ public:
 		if (WSAStartup(MAKEWORD(2, 2), &data) != 0)
 			throw std::runtime_error("WSAStartup failed");
 		currentSockaddr_.sin_family = AF_INET;
-		currentSockaddr_.sin_addr.S_un.S_addr = ADDR_ANY;
+		currentSockaddr_.sin_addr.S_un.S_addr = htonl(INADDR_ANY);
 		currentSockaddr_.sin_port = htons(port);
-
+		createAndBindSock();
+	};
+	UDPTransport() {
+		if (WSAStartup(MAKEWORD(2, 2), &data) != 0)
+			throw std::runtime_error("WSAStartup failed");
+		currentSockaddr_.sin_family = AF_INET;
+		currentSockaddr_.sin_addr.S_un.S_addr = ADDR_ANY;
 		createAndBindSock();
 	};
 
@@ -88,14 +96,16 @@ public:
 		WSACleanup();
 	};
 
-	void startReceive(DataCallback cb) override {
+	void startReceive(DataCallback cb, QueuePush qp) override {
 		createAndBindSock();
-		sockaddr_in targetSockaddr;
-		targetSockaddr.sin_family = AF_INET;
-		dataCallBack = cb;
-		readerThread = std::thread([this, targetSockaddr]() {
+
+		readerThread = std::thread([this, cb = std::move(cb), qp = std::move(qp)]() {
+
+			sockaddr_in targetSockaddr;
+			targetSockaddr.sin_family = AF_INET;
 			const int sizeOfBuffer = 4096;
 			uint8_t buffer[sizeOfBuffer];
+
 			while (running) {
 				int TargetSockaddrLen = sizeof(targetSockaddr);
 				int len = recvfrom(currentSocket_, (char*)buffer, sizeOfBuffer, 0, (sockaddr*)&targetSockaddr, &TargetSockaddrLen);
@@ -105,18 +115,18 @@ public:
 					}
 					continue;
 				}
-				if (dataCallBack) {
-					dataCallBack(std::span<const uint8_t>(buffer, len), targetSockaddr);
+				if (cb) {
+					cb(std::span<const uint8_t>(buffer, len), targetSockaddr, qp);
 				}
 			}
-		});
+			});
 	};
 
-	void send(std::span<const uint8_t> data, const sockaddr_in& targetSockaddr) override {
+	void send(message msg) override {
 		createAndBindSock();
-		sendto(currentSocket_, reinterpret_cast<const char*>(data.data()), data.size_bytes(), 0, (sockaddr*)&targetSockaddr, sizeof(targetSockaddr));
+		sendto(currentSocket_, reinterpret_cast<const char*>(msg.payload.data()), static_cast<int>(msg.payload.size()), 0, (sockaddr*)&msg.targetSockaddr_, sizeof(msg.targetSockaddr_));
 	};
-	
+
 	void stopReceive() override {
 		running = false;
 		if (currentSocket_ != INVALID_SOCKET) {
@@ -130,22 +140,31 @@ public:
 };
 
 // third layer Parser&Serialize Layer — MessageParser
-template<typename T>
-void feedData(std::span<const uint8_t> data, sockaddr_in targetSockaddr, std::function<void(T structure, sockaddr_in targetSockaddr)> queuePush) {
+
+using ParsedData = std::variant<player>;
+
+struct IncomingPacket {
+	ParsedData structure_;
+	sockaddr_in sender_;
+};
+
+void feedData(std::span<const uint8_t> data, sockaddr_in targetSockaddr, std::function<void(IncomingPacket packet)> queuePush) {
 	if (data.size() < sizeof(MsgId)) return;
 
 	MsgId id;
 	memcpy(&id, data.data(), sizeof(MsgId));
 	std::span<const uint8_t> payload = data.subspan(sizeof(MsgId));
-	
+
 	switch (id) {
-		case(1):
-			player player1;
-			memcpy(&player1, payload.data(), sizeof(player));
-			queuePush(player1, targetSockaddr);
-			break;
-		default:
-			break;
+	case(1): {
+		player player1;
+		memcpy(&player1, payload.data(), sizeof(player));
+		queuePush(IncomingPacket{ player1, targetSockaddr });
+		break;
+	}
+	default: {
+		break;
+	}
 	}
 }
 
@@ -154,34 +173,66 @@ void feedData(std::span<const uint8_t> data, sockaddr_in targetSockaddr, std::fu
 template<typename T>
 struct CorMap;
 
-template<> struct CorMap<player> { static constexpr MsgId value = 1; };
+template<> struct CorMap<player> { static constexpr MsgId id = 1; };
 
 // third layer Parser&Serialize Layer — MessageSerializer
 template<typename T>
-Message serializeData(T structure)  {
+message serializeData(T structure, sockaddr_in targetSockaddr) {
 	std::vector<uint8_t> buffer(sizeof(structure) + sizeof(MsgId));
 	MsgId id = CorMap<T>::id;
-	memcpy(buffer.data(), id&, sizeof(MsgId));
-	memcpy(buffer.data()+sizeof(MsgId), structure&, sizeof(structure));
-	return Message(buffer);
+	switch (id) {
+	case(1): {
+		memcpy(buffer.data(), &id, sizeof(MsgId));
+		memcpy(buffer.data() + sizeof(MsgId), &structure, sizeof(structure));
+		return message(buffer, targetSockaddr);
+	}
+	default: {
+		throw std::invalid_argument("Invalid structure");
+	}
+	}
 }
 
 //fourth layer queue
 
-using ParsedData = std::variant<player>;
-
-
-struct IncomingPacket {
-	ParsedData structure;
-	sockaddr_in sender;
-};
-
 class queueOfMesseges {
 	std::queue<IncomingPacket> queue_;
+	std::mutex mutex_;
 public:
+	void push(IncomingPacket packet) {
+		std::lock_guard<std::mutex> lock(mutex_);
+		queue_.push(packet);
+	}
 
+	bool pop(IncomingPacket& packet) {
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (queue_.empty()) {
+			return false;
+		}
+		packet = std::move(queue_.front());
+		queue_.pop();
+		return true;
+	}
 };
 
-void main() {
+int main() {
+	player player1{1, 400, 0, 5.213213, 0};
+	int port;
+	std::cin >> port;
+	sockaddr_in targetSockaddr;
+	targetSockaddr.sin_family = AF_INET;
+	inet_pton(AF_INET, "127.0.0.1", &targetSockaddr.sin_addr);
+	targetSockaddr.sin_port = htons(port);
+	try {
+		message msg = serializeData(player1, targetSockaddr);
+		UDPTransport udptrans(8000);
+
+		queueOfMesseges queue;
+		udptrans.send(msg);
+	}
+	catch (std::exception& e)
+	{
+		std::cerr << "Erorr: " << e.what() << "\n";
+	}
+	
 
 }
